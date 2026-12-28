@@ -1,0 +1,504 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>RPG Engine - Step 1</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; -webkit-tap-highlight-color:transparent; }
+  html, body { width:100%; height:100%; overflow:hidden; background:#000; touch-action:none; overscroll-behavior:none; }
+
+  /* 3:2 screen, as large as fits */
+  #screen {
+    position:fixed; left:50%; top:50%; transform:translate(-50%,-50%);
+    width:min(100vw, 150vh); height:min(66.6667vw, 100vh);
+    image-rendering:pixelated; display:block;
+  }
+  @supports (height:100dvh) {
+    #screen { width:min(100vw, 150dvh); height:min(66.6667vw, 100dvh); }
+  }
+
+  /* landscape: controls overlap the screen */
+  :root { --btn:min(13vmin, 64px); }
+  #dpad, #ab { position:fixed; bottom:12vmin; touch-action:none; }
+  #dpad { left:max(16px, env(safe-area-inset-left)); width:calc(var(--btn)*3); height:calc(var(--btn)*3); }
+  #ab { right:max(16px, env(safe-area-inset-right)); width:calc(var(--btn)*2.8); height:calc(var(--btn)*2.2); }
+
+  .pad, .round { position:absolute; background:rgba(120,120,130,.55); color:#fff; display:flex; align-items:center; justify-content:center; font:bold calc(var(--btn)*.4) sans-serif; }
+  .pad { width:var(--btn); height:var(--btn); }
+  [data-k="up"]    { left:var(--btn); top:0; border-radius:8px 8px 0 0; }
+  [data-k="left"]  { left:0; top:var(--btn); border-radius:8px 0 0 8px; }
+  [data-k="right"] { left:calc(var(--btn)*2); top:var(--btn); border-radius:0 8px 8px 0; }
+  [data-k="down"]  { left:var(--btn); top:calc(var(--btn)*2); border-radius:0 0 8px 8px; }
+  #mid { left:var(--btn); top:var(--btn); }
+  .round { width:calc(var(--btn)*1.3); height:calc(var(--btn)*1.3); border-radius:50%; touch-action:none; }
+  [data-k="b"] { left:0; bottom:0; }
+  [data-k="a"] { right:0; top:0; }
+  #meta { position:fixed; left:50%; bottom:max(4px, env(safe-area-inset-bottom)); transform:translateX(-50%); display:flex; gap:14px; }
+  .sel { width:64px; height:22px; border-radius:11px; background:rgba(120,120,130,.55); color:#fff; display:flex; align-items:center; justify-content:center; font:bold 10px sans-serif; touch-action:none; }
+  @media (orientation:portrait) { #meta { bottom:max(20px, env(safe-area-inset-bottom)); } }
+  .on { background:rgba(255,255,255,.8); color:#000; }
+
+  /* portrait: screen at the top, controls underneath */
+  @media (orientation:portrait) {
+    #screen { top:0; transform:translateX(-50%); }
+    :root { --btn:min(14vw, 72px); }
+    #dpad, #ab {
+      bottom:auto;
+      top:calc(66.6667vw + (100vh - 66.6667vw) / 2);
+      transform:translateY(-50%);
+    }
+    @supports (height:100dvh) {
+      #dpad, #ab { top:calc(66.6667vw + (100dvh - 66.6667vw) / 2); }
+    }
+  }
+</style>
+</head>
+<body>
+<canvas id="screen" width="240" height="160"></canvas>
+
+<div id="dpad">
+  <div class="pad" data-k="up">▲</div>
+  <div class="pad" data-k="left">◀</div>
+  <div class="pad" id="mid"></div>
+  <div class="pad" data-k="right">▶</div>
+  <div class="pad" data-k="down">▼</div>
+</div>
+<div id="ab">
+  <div class="round" data-k="b">B</div>
+  <div class="round" data-k="a">A</div>
+</div>
+
+<div id="meta">
+  <div class="sel" data-k="select">SELECT</div>
+  <div class="sel" data-k="start">START</div>
+</div>
+
+<script>
+// ---------- input ----------
+const keys = { up:false, down:false, left:false, right:false, a:false, b:false, start:false, select:false };
+const pressed = {};            // true for one update after a new press
+const touches = new Map();     // pointerId -> button name
+const keyboard = new Set();
+const keymap = { ArrowUp:'up', ArrowDown:'down', ArrowLeft:'left', ArrowRight:'right', z:'b', x:'a', Enter:'start', Shift:'select' };
+
+function sync() {
+  const active = new Set([...touches.values(), ...keyboard]);
+  for (const k in keys) {
+    const down = active.has(k);
+    if (down && !keys[k]) pressed[k] = true;
+    keys[k] = down;
+    document.querySelector(`[data-k="${k}"]`).classList.toggle('on', down);
+  }
+}
+
+// d-pad: direction from finger position, so you can slide between arrows
+const dpad = document.getElementById('dpad');
+function dpadDir(e) {
+  const r = dpad.getBoundingClientRect();
+  const x = e.clientX - (r.left + r.width / 2);
+  const y = e.clientY - (r.top + r.height / 2);
+  if (Math.hypot(x, y) < r.width * 0.1) return null;
+  if (Math.abs(x) > Math.abs(y)) return x > 0 ? 'right' : 'left';
+  return y > 0 ? 'down' : 'up';
+}
+
+function bind(el, getName) {
+  const set = e => { e.preventDefault(); touches.set(e.pointerId, getName(e)); sync(); };
+  const end = e => { touches.delete(e.pointerId); sync(); };
+  el.addEventListener('pointerdown', e => { el.setPointerCapture(e.pointerId); set(e); });
+  el.addEventListener('pointermove', e => { if (touches.has(e.pointerId)) set(e); });
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+  el.addEventListener('lostpointercapture', end);
+}
+bind(dpad, dpadDir);
+document.querySelectorAll('.round, .sel').forEach(el => bind(el, () => el.dataset.k));
+
+addEventListener('keydown', e => { const k = keymap[e.key]; if (k) { e.preventDefault(); keyboard.add(k); sync(); } });
+addEventListener('keyup',   e => { const k = keymap[e.key]; if (k) { keyboard.delete(k); sync(); } });
+addEventListener('blur', () => { keyboard.clear(); touches.clear(); sync(); });
+addEventListener('contextmenu', e => e.preventDefault());
+
+// ---------- game ----------
+const ctx = document.getElementById('screen').getContext('2d');
+// x,y are pixels. tx,ty is the tile the player is on or walking to.
+const player = { tx:14, ty:9, x:224, y:144, dir:'down', speed:0, moving:false, dist:0 };
+const dirs = { up:[0,-1], down:[0,1], left:[-1,0], right:[1,0] };
+const solid = '~#RHDWB';
+
+function blocked(x, y) {
+  const g = map.ground[y]?.[x], o = map.objects[y]?.[x];
+  if (g === undefined) return true;
+  const e = eventAt(x, y);
+  if (e && e.look && !e.touch) return true;   // npcs and signs are solid
+  if (map.warps[x + ',' + y]) return false;   // doors can be entered
+  return solid.includes(g) || solid.includes(o);
+}
+
+// ---------- events: fill these in ----------
+// look: 'npc', 'sign', or none (invisible). touch:true runs when stepped on.
+// commands: ['say', text]  ['set', flag]  ['give', item]
+//           ['warp', map, x, y]  ['if', flag, thenList, elseList]
+const events = {
+  town: [
+    { x:13, y:8, look:'sign', run:[ ['say', 'WELCOME TO TOWN. The route is to the east.'] ] },
+    { x:17, y:6, look:'npc', run:[
+      ['if', 'gotPotion',
+        [ ['say', 'Use that potion wisely.'] ],
+        [ ['say', 'Hi there! Take this with you.'],
+          ['give', 'Potion'],
+          ['set', 'gotPotion'],
+          ['say', 'You got a Potion!'] ]]
+    ]}
+  ]
+};
+
+const flags = {}, items = [];
+let queue = [], message = null;
+
+const mapName = () => Object.keys(maps).find(k => maps[k] === map);
+const eventAt = (x, y) => (events[mapName()] || []).find(e => e.x === x && e.y === y);
+
+const commands = {
+  say:  text => message = text,
+  set:  flag => flags[flag] = true,
+  give: item => items.push(item),
+  warp: (name, x, y) => goTo(name, x, y),
+  if:   (flag, yes = [], no = []) => queue.unshift(...(flags[flag] ? yes : no))
+};
+
+// run commands until one needs to wait (a message or a map change)
+function runQueue() {
+  while (queue.length && !message && !fade) {
+    const [name, ...args] = queue.shift();
+    commands[name](...args);
+  }
+}
+
+// ---------- start menu, items, save / load ----------
+const SAVE_KEY = 'rpg-engine-save';
+const options = ['BAG', 'SAVE', 'LOAD', 'EXIT'];
+let menu = null;        // { view:'main' | 'bag', cursor }
+let wantMenu = false;   // START pressed, open once standing still
+
+function saveGame() {
+  const { tx, ty, dir } = player;
+  try {
+    localStorage.setItem(SAVE_KEY, JSON.stringify({ map:mapName(), tx, ty, dir, flags, items }));
+    message = 'Game saved.';
+  } catch { message = 'Could not save here.'; }
+}
+
+function loadGame() {
+  let d;
+  try { d = JSON.parse(localStorage.getItem(SAVE_KEY)); } catch {}
+  if (!d || !maps[d.map]) { message = 'No save file found.'; return; }
+  map = maps[d.map];
+  Object.assign(player, { tx:d.tx, ty:d.ty, x:d.tx*16, y:d.ty*16, dir:d.dir, moving:false });
+  for (const k in flags) delete flags[k];
+  Object.assign(flags, d.flags);
+  items.splice(0, items.length, ...d.items);
+  queue = [];
+  message = 'Game loaded.';
+}
+
+function updateMenu() {
+  if (pressed.start) { menu = null; return; }
+  if (menu.view === 'bag') { if (pressed.b) menu.view = 'main'; return; }
+  if (pressed.up)   menu.cursor = (menu.cursor + options.length - 1) % options.length;
+  if (pressed.down) menu.cursor = (menu.cursor + 1) % options.length;
+  if (pressed.b) menu = null;
+  else if (pressed.a) {
+    const choice = options[menu.cursor];
+    if (choice === 'BAG') menu.view = 'bag';
+    else {
+      menu = null;
+      if (choice === 'SAVE') saveGame();
+      if (choice === 'LOAD') loadGame();
+    }
+  }
+}
+
+function drawBox(x, y, w, h) {
+  ctx.fillStyle = '#222'; ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = '#fff'; ctx.fillRect(x+2, y+2, w-4, h-4);
+  ctx.fillStyle = '#222'; ctx.font = '8px monospace';
+}
+
+function drawMenu() {
+  if (menu.view === 'main') {
+    drawBox(168, 4, 68, options.length * 14 + 10);
+    options.forEach((name, i) => ctx.fillText((i === menu.cursor ? '▶ ' : '  ') + name, 176, 18 + i*14));
+    return;
+  }
+  drawBox(40, 8, 160, 144);
+  ctx.fillText('BAG          B: back', 50, 22);
+  const counts = {};
+  items.forEach(name => counts[name] = (counts[name] || 0) + 1);
+  const rows = Object.entries(counts);
+  if (!rows.length) ctx.fillText('Empty', 50, 42);
+  rows.slice(0, 9).forEach(([name, n], i) => ctx.fillText(`${name} x${n}`, 50, 42 + i*12));
+}
+
+function update() {
+  step();
+  for (const k in pressed) delete pressed[k];
+}
+
+function step() {
+  if (pressed.start && !menu && !message && !fade && !queue.length) { wantMenu = true; pressed.start = false; }
+  if (fade) return updateFade();
+  if (menu) return updateMenu();
+  if (message) { if (pressed.a) { message = null; runQueue(); } return; }
+  if (queue.length) return runQueue();
+  if (wantMenu && !player.moving) { wantMenu = false; menu = { view:'main', cursor:0 }; return; }
+  if (!player.moving && pressed.a) {   // talk to whatever you face
+    const [dx, dy] = dirs[player.dir];
+    const e = eventAt(player.tx + dx, player.ty + dy);
+    if (e && !e.touch) { queue = [...e.run]; return runQueue(); }
+  }
+  // start a new step only when standing on a tile
+  if (!player.moving) {
+    const d = Object.keys(dirs).find(k => keys[k]);
+    if (d) {
+      player.dir = d;
+      const nx = player.tx + dirs[d][0], ny = player.ty + dirs[d][1];
+      const w = map.ground[0].length;
+      if (nx >= w && map.east)      goTo(map.east, 0, ny);
+      else if (nx < 0 && map.west)  goTo(map.west, maps[map.west].ground[0].length - 1, ny);
+      else if (!blocked(nx, ny)) {
+        player.tx = nx; player.ty = ny;
+        player.moving = true;
+        player.speed = keys.b ? 2 : 1;   // hold B to run
+      }
+    }
+  }
+  if (player.moving) {
+    const [dx, dy] = dirs[player.dir];
+    player.x += dx * player.speed;
+    player.y += dy * player.speed;
+    player.dist += player.speed;
+    if (player.x === player.tx * 16 && player.y === player.ty * 16) {
+      player.moving = false;
+      const warp = map.warps[player.tx + ',' + player.ty];
+      if (warp) goTo(...warp);
+      const e = eventAt(player.tx, player.ty);
+      if (e?.touch) { queue = [...e.run]; runQueue(); }
+    }
+  }
+}
+
+// ---------- tile map ----------
+// Edit the strings to change the map. Each character is one 16px tile.
+// . grass  , path  ~ water  # tree trunk  T treetop  R roof  H wall  D door  space = empty
+const town = {
+  ground: [
+    "..............................",
+    "..............................",
+    "..............................",
+    "..............................",
+    "..............................",
+    "..............................",
+    "..............................",
+    ",,,,,,,,,,,,,,,,,,,,,,,,,,,,,,",
+    "..............,,..............",
+    "..............,,..............",
+    "..............,,..............",
+    "..............,,.....~~~~~....",
+    "..............,,.....~~~~~....",
+    "..............,,.....~~~~~....",
+    "...,,,,,,,,,,,,,.....~~~~~....",
+    "..............,,..............",
+    "..............,,..............",
+    "..............,,..............",
+    "..............,,..............",
+    "..............,,.............."],
+  objects: [
+    "                              ",
+    "# # # # # # # # # # # # # # # ",
+    "                              ",
+    "           #              #   ",
+    "   RRRR            RRRR       ",
+    "   HHHH            HHHH       ",
+    "   HDHH            HDHH       ",
+    "                              ",
+    "                              ",
+    "  #                           ",
+    "          #                   ",
+    "   RRRR                       ",
+    "   HHHH                       ",
+    "   HDHH                       ",
+    "                   #          ",
+    "                              ",
+    "                           #  ",
+    "        #                     ",
+    "                  #           ",
+    " # # # # # # # # # # # # # # #"],
+  above: [ // drawn over the player
+    "T T T T T T T T T T T T T T T ",
+    "                              ",
+    "           T              T   ",
+    "                              ",
+    "                              ",
+    "                              ",
+    "                              ",
+    "                              ",
+    "  T                           ",
+    "          T                   ",
+    "                              ",
+    "                              ",
+    "                              ",
+    "                   T          ",
+    "                              ",
+    "                           T  ",
+    "        T                     ",
+    "                  T           ",
+    " T T T T T T T T T T T T T T T",
+    "                              "]
+};
+
+// ---------- other maps and connections ----------
+function makeMap(w, h, fill) {
+  const grid = c => Array.from({ length:h }, () => Array(w).fill(c));
+  return { ground:grid(fill), objects:grid(' '), above:grid(' '), warps:{} };
+}
+const tree = (m, x, y) => { m.objects[y][x] = '#'; m.above[y-1][x] = 'T'; };
+
+// route east of town
+const route = makeMap(30, 20, '.');
+route.ground[7].fill(',');
+for (let x = 0; x < 30; x += 2) { tree(route, x, 1); tree(route, x+1, 19); }
+[[5,4],[9,11],[12,5],[17,10],[18,3],[23,13],[25,5]].forEach(([x,y]) => tree(route, x, y));
+for (let y = 10; y < 15; y++) for (let x = 3; x < 7; x++) route.ground[y][x] = '~';
+
+// edges: walking off one side arrives on the other
+const maps = { town, route };
+town.warps = {};
+town.east = 'route';
+route.west = 'town';
+
+// every door gets its own room. 'M' is the exit mat
+[[4,6], [20,6], [4,13]].forEach(([x, y], i) => {
+  const room = makeMap(10, 8, '_');
+  room.objects[0].fill('W');
+  room.objects[2][2] = room.objects[2][3] = 'B';   // table
+  room.ground[7][4] = 'M';
+  room.warps['4,7'] = ['town', x, y+1];
+  maps['room' + i] = room;
+  town.warps[x + ',' + y] = ['room' + i, 4, 7];
+});
+
+let map = town;
+let fade = null;   // { t, to:[name, x, y] } while changing maps
+
+function goTo(name, x, y) { fade = { t:0, to:[name, x, y] }; }
+
+function updateFade() {
+  fade.t++;
+  if (fade.t === 15) {                 // screen is black: swap maps
+    const [name, x, y] = fade.to;
+    map = maps[name];
+    Object.assign(player, { tx:x, ty:y, x:x*16, y:y*16, moving:false });
+  }
+  if (fade.t === 30) fade = null;
+}
+
+// each tile: [base color, x, y, w, h, detail color]
+const tiles = {
+  '.': ['#63b558'],
+  ',': ['#d8c082'],
+  '~': ['#3d8fd6', 3,6,10,2,'#8cc4f0'],
+  '#': [null,      6,0,4,16,'#7a4a24'],
+  'T': [null,      1,2,14,14,'#2f7a37'],
+  'R': ['#b84a3a', 0,12,16,4,'#8e3429'],
+  'H': ['#e8dcc0', 4,4,8,6,'#7fb4d9'],
+  'D': ['#e8dcc0', 3,2,10,14,'#6b4226'],
+  '_': ['#c99f6b', 0,15,16,1,'#b0875a'],
+  'M': ['#c99f6b', 1,6,14,9,'#a83a3a'],
+  'W': ['#8d9bb5', 0,12,16,4,'#5d6980'],
+  'B': [null,      0,2,16,12,'#7a4a24']
+};
+
+function drawLayer(layer) {
+  layer.forEach((row, y) => [...row].forEach((ch, x) => {
+    if (!tiles[ch]) return;
+    const [base, dx, dy, w, h, detail] = tiles[ch];
+    if (base) { ctx.fillStyle = base; ctx.fillRect(x*16, y*16, 16, 16); }
+    if (detail) { ctx.fillStyle = detail; ctx.fillRect(x*16+dx, y*16+dy, w, h); }
+  }));
+}
+
+function drawPlayer() {
+  const { x, y, dir } = player;
+  const step = player.moving && player.dist % 16 < 8;
+  const foot = Math.floor(player.dist / 16) % 2;   // alternate legs
+  const r = (c, a, b, w, h) => { ctx.fillStyle = c; ctx.fillRect(x+a, y+b, w, h); };
+  r('#2b2b44', 4, 12, 3, step && foot === 0 ? 2 : 4);
+  r('#2b2b44', 9, 12, 3, step && foot === 1 ? 2 : 4);
+  r('#d53434', 3, 7, 10, 6);                       // shirt
+  r('#f0c090', 4, 0, 8, 7);                        // head
+  r('#5a3a22', 4, 0, 8, dir === 'up' ? 7 : 2);     // hair
+  if (dir === 'down')  { r('#000', 5, 3, 2, 2); r('#000', 9, 3, 2, 2); }
+  if (dir === 'left')  r('#000', 5, 3, 2, 2);
+  if (dir === 'right') r('#000', 9, 3, 2, 2);
+}
+
+function drawEvents() {
+  for (const e of events[mapName()] || []) {
+    const r = (c, a, b, w, h) => { ctx.fillStyle = c; ctx.fillRect(e.x*16+a, e.y*16+b, w, h); };
+    if (e.look === 'sign') { r('#7a4a24', 7, 8, 2, 8); r('#b98a55', 2, 2, 12, 8); }
+    if (e.look === 'npc')  { r('#3457d5', 3, 7, 10, 9); r('#f0c090', 4, 0, 8, 7); r('#222', 4, 0, 8, 2); }
+  }
+}
+
+function drawMessage() {
+  ctx.fillStyle = '#222'; ctx.fillRect(4, 112, 232, 44);
+  ctx.fillStyle = '#fff'; ctx.fillRect(6, 114, 228, 40);
+  ctx.fillStyle = '#222'; ctx.font = '8px monospace';
+  let line = '', y = 126;
+  for (const word of message.split(' ')) {
+    if (ctx.measureText(line + word).width > 216) { ctx.fillText(line, 12, y); line = ''; y += 11; }
+    line += word + ' ';
+  }
+  ctx.fillText(line, 12, y);
+}
+
+function draw() {
+  // camera follows the player and stops at the map edges
+  // (maps smaller than the screen are centered)
+  const clamp = (v, max) => max < 0 ? max / 2 : Math.max(0, Math.min(v, max));
+  const camX = clamp(player.x + 8 - 120, map.ground[0].length * 16 - 240);
+  const camY = clamp(player.y + 8 - 80,  map.ground.length * 16 - 160);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, 240, 160);
+  ctx.save();
+  ctx.translate(-camX, -camY);
+  drawLayer(map.ground);
+  drawLayer(map.objects);
+  drawEvents();
+  drawPlayer();
+  drawLayer(map.above);
+  ctx.restore();
+  if (menu) drawMenu();
+  if (message) drawMessage();
+  if (fade) {
+    ctx.fillStyle = `rgba(0,0,0,${1 - Math.abs(fade.t - 15) / 15})`;
+    ctx.fillRect(0, 0, 240, 160);
+  }
+}
+
+// ---------- fixed-step loop ----------
+const STEP = 1000 / 60;
+let last = performance.now(), acc = 0;
+function loop(now) {
+  acc += Math.min(Math.max(now - last, 0), 250);
+  last = now;
+  while (acc >= STEP) { update(); acc -= STEP; }
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
