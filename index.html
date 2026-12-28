@@ -141,6 +141,7 @@ function blocked(x, y) {
 // commands: ['say', text]  ['set', flag]  ['give', item]
 //           ['warp', map, x, y]  ['if', flag, thenList, elseList]
 const events = {
+  route: [ { x:7, y:9, look:'card', gone:'card1', run:[ ['blank', 1], ['set', 'card1'], ['say', 'You found a blank card!'] ] } ],
   room0: [ { x:7, y:2, run:[ ['heal'], ['say', 'You rest in your bed. Your team is healed.'] ] } ],
   town: [
     { x:13, y:8, look:'sign', run:[ ['say', 'WELCOME TO TOWN. The route is to the east.'] ] },
@@ -150,7 +151,9 @@ const events = {
         [ ['say', 'Hi there! Take this with you.'],
           ['give', 'Potion'],
           ['set', 'gotPotion'],
-          ['say', 'You got a Potion!'] ]]
+          ['say', 'You got a Potion!'],
+          ['blank', 3],
+          ['say', 'And 3 blank cards!'] ]]
     ]}
   ]
 };
@@ -159,7 +162,7 @@ const flags = {}, items = [];
 let queue = [], message = null;
 
 const mapName = () => Object.keys(maps).find(k => maps[k] === map);
-const eventAt = (x, y) => (events[mapName()] || []).find(e => e.x === x && e.y === y);
+const eventAt = (x, y) => (events[mapName()] || []).find(e => e.x === x && e.y === y && !flags[e.gone]);
 
 const commands = {
   say:  text => message = text,
@@ -167,6 +170,7 @@ const commands = {
   give: item => items.push(item),
   do:   fn => fn(),
   heal: () => healAll(),
+  blank: n => blanks += Math.max(0, Math.min(n, DECK_MAX - owned())),
   warp: (name, x, y) => goTo(name, x, y),
   if:   (flag, yes = [], no = []) => queue.unshift(...(flags[flag] ? yes : no))
 };
@@ -208,16 +212,104 @@ function newMonster(name, level) {
   return m;
 }
 
-const party = [];
+const party = [];     // up to 7 soul cards you battle with
+const storage = [];   // the rest of your soul cards
+const DECK_MAX = 54;  // soul cards + blank cards
+const owned = () => party.length + storage.length + blanks;
 let blanks = 3;
 let battle = null;    // { me, foe, cursor }
-const healAll = () => party.forEach(m => m.hp = stats(m).hp);
+const healAll = () => [...party, ...storage].forEach(m => m.hp = stats(m).hp);
+
+// ---------- title screen and main menu ----------
+function readSave() {
+  try {
+    const d = JSON.parse(localStorage.getItem('rpg-engine-save'));
+    return d && d.party ? d : null;
+  } catch { return null; }
+}
+let playTime = 0;   // in updates, 60 per second
+let title = { view:'press', cursor:0, t:0, save:readSave() };
+const titleRows = () => title.save ? ['CONTINUE', 'NEW GAME', 'OPTION'] : ['NEW GAME', 'OPTION'];
+
+function updateTitle() {
+  title.t++;
+  if (title.view === 'press') { if (pressed.start || pressed.a) title.view = 'menu'; return; }
+  if (title.view === 'option') { if (pressed.b) title.view = 'menu'; return; }
+  const rows = titleRows(), n = rows.length;
+  if (pressed.up)   title.cursor = (title.cursor + n - 1) % n;
+  if (pressed.down) title.cursor = (title.cursor + 1) % n;
+  if (pressed.b) { title.view = 'press'; return; }
+  if (!pressed.a) return;
+  const choice = rows[title.cursor];
+  if (choice === 'OPTION') { title.view = 'option'; return; }
+  title = null;
+  if (choice === 'CONTINUE') { loadGame(); message = null; }
+  else starter = { cursor:0 };
+}
+
+function centered(text, y, color, font) {
+  ctx.font = font; ctx.textAlign = 'center';
+  ctx.fillStyle = '#10203a'; ctx.fillText(text, 121, y+1);
+  ctx.fillStyle = color;     ctx.fillText(text, 120, y);
+  ctx.textAlign = 'left';
+}
+
+function drawPressStart() {
+  const sky = ctx.createLinearGradient(0, 0, 0, 160);
+  sky.addColorStop(0, '#2b1f5c'); sky.addColorStop(1, '#2fa89a');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, 240, 160);
+  ctx.fillStyle = 'rgba(255,255,255,.25)';   // drifting clouds
+  [[20,20,50],[150,44,70],[60,104,40],[190,126,60]].forEach(([x,y,w]) => {
+    const cx = (x + title.t / 6) % 320 - 80;
+    ctx.fillRect(cx, y, w, 6); ctx.fillRect(cx + 10, y - 4, w - 24, 4);
+  });
+  [['fire', -0.35, -34], ['water', 0.35, 34], ['earth', 0, 0]].forEach(([type, angle, dx]) => {
+    ctx.save();
+    ctx.translate(120 + dx, 88 + Math.sin(title.t / 30 + dx) * 2);
+    ctx.rotate(angle);
+    ctx.fillStyle = '#f4ecd0'; ctx.fillRect(-18, -26, 36, 52);
+    ctx.fillStyle = colors[type]; ctx.fillRect(-15, -23, 30, 46);
+    ctx.fillStyle = '#fff'; ctx.fillRect(-8, -8, 5, 5); ctx.fillRect(3, -8, 5, 5);
+    ctx.restore();
+  });
+  centered('DREAMSCAPE', 34, '#ffd94a', 'bold 28px monospace');
+  centered('SOUL CARDS', 47, '#fff', 'bold 10px monospace');
+  if (title.t % 60 < 40) centered('PRESS START', 140, '#fff', 'bold 12px monospace');
+}
+
+function panel(y, h, selected) {
+  ctx.fillStyle = '#4a3b30'; ctx.fillRect(24, y, 192, h);
+  ctx.fillStyle = selected ? '#fff' : '#a9a6bd'; ctx.fillRect(26, y+2, 188, h-4);
+  ctx.fillStyle = '#e8a860';   // corner studs
+  [[23,y-1],[213,y-1],[23,y+h-3],[213,y+h-3]].forEach(([a,b]) => ctx.fillRect(a, b, 4, 4));
+  ctx.fillStyle = '#333'; ctx.font = 'bold 10px monospace';
+}
+
+function drawTitle() {
+  if (title.view === 'press') return drawPressStart();
+  ctx.fillStyle = title.view === 'option' ? '#000' : '#6f78c8';
+  ctx.fillRect(0, 0, 240, 160);
+  if (title.view === 'option') return;   // blank for now, B goes back
+  let y = 6;
+  titleRows().forEach((name, i) => {
+    const h = name === 'CONTINUE' ? 62 : 28;
+    panel(y, h, i === title.cursor);
+    ctx.fillText(name, 34, y + 17);
+    if (name === 'CONTINUE') {
+      const d = title.save, cards = [...d.party, ...(d.storage || [])];
+      const min = Math.floor((d.playTime || 0) / 3600);
+      ctx.fillStyle = '#8a2b8a'; ctx.font = '8px monospace';
+      ctx.fillText(`TIME  ${Math.floor(min/60)}:${String(min % 60).padStart(2,'0')}`, 34, y + 34);
+      ctx.fillText(`SOULS ${new Set(cards.map(m => m.species)).size}/54`, 34, y + 47);
+      ctx.fillText(`DECK  ${cards.length + d.blanks}/54`, 130, y + 47);
+    }
+    y += h + 8;
+  });
+}
 
 // ---------- new game ----------
-let hasSave = false;
-try { hasSave = !!localStorage.getItem('rpg-engine-save'); } catch {}
-let starter = { cursor:0 };
-const starterRows = hasSave ? [...starters, 'CONTINUE'] : starters;
+let starter = null;
+const starterRows = starters;
 
 function updateStarter() {
   const n = starterRows.length;
@@ -226,7 +318,6 @@ function updateStarter() {
   if (!pressed.a) return;
   const choice = starterRows[starter.cursor];
   starter = null;
-  if (choice === 'CONTINUE') return loadGame();
   party.push(newMonster(choice, 5));
   message = `${choice} joined you! You also have 3 blank cards.`;
 }
@@ -278,8 +369,38 @@ function checkFaint() {
     }
     queue = [...after, ['do', () => battle = null]];
   } else if (me.hp <= 0) {
-    queue = [['say', `${me.species} fainted!`], ['do', wakeUp]];
+    const next = party.find(m => m.hp > 0);
+    queue = [['say', `${me.species} fainted!`], next
+      ? ['do', () => { battle.me = next; queue.unshift(['say', `Go, ${next.species}!`]); }]
+      : ['do', wakeUp]];
   }
+}
+
+// lower HP and lower level are easier to catch
+function catchChance(foe) {
+  return 0.3 + 0.6 * (1 - foe.hp / stats(foe).hp) - (foe.level - 3) * 0.05;
+}
+const foeTurn = () => ['do', () => attack(battle.foe, battle.me)];
+
+function throwCard() {
+  if (blanks < 1) return [['say', 'You have no blank cards!']];
+  const { foe } = battle;
+  blanks--;                        // used up, hit or miss
+  if (Math.random() >= catchChance(foe))
+    return [['say', 'The soul broke free! The card is gone.'], foeTurn()];
+  const toParty = party.length < 7;
+  (toParty ? party : storage).push(foe);
+  return [['say', `You captured ${foe.species}!`],
+          ['say', toParty ? 'It joined your party.' : 'It went to your deck.'],
+          ['do', () => battle = null]];
+}
+
+function swapNext() {
+  const i = party.indexOf(battle.me);
+  const next = [...party.slice(i+1), ...party.slice(0, i)].find(m => m.hp > 0);
+  if (!next) return [['say', 'No one else can fight!']];
+  battle.me = next;
+  return [['say', `Go, ${next.species}!`], foeTurn()];
 }
 
 function wakeUp() {
@@ -300,10 +421,14 @@ function playTurn() {
 }
 
 function updateBattle() {
-  if (pressed.up || pressed.down) battle.cursor = 1 - battle.cursor;
+  // 2x2 menu: 0 ATTACK, 1 CARD, 2 SWAP, 3 RUN
+  if (pressed.left || pressed.right) battle.cursor ^= 1;
+  if (pressed.up || pressed.down) battle.cursor ^= 2;
   if (!pressed.a) return;
   if (battle.cursor === 0) return playTurn();
-  queue = [['say', 'You got away.'], ['do', () => battle = null]];
+  if (battle.cursor === 1) queue = throwCard();
+  else if (battle.cursor === 2) queue = swapNext();
+  else queue = [['say', 'You got away.'], ['do', () => battle = null]];
   runQueue();
 }
 
@@ -322,21 +447,22 @@ function drawBattle() {
   side(battle.foe, 6, 8, 178, 10);
   side(battle.me, 106, 70, 26, 70);
   if (!message && !queue.length) {
-    drawBox(150, 116, 86, 40);
-    ['ATTACK', 'RUN'].forEach((t, i) => ctx.fillText((i === battle.cursor ? '▶ ' : '  ') + t, 160, 132 + i*14));
+    drawBox(92, 108, 144, 40);
+    ['ATTACK', `CARD x${blanks}`, 'SWAP', 'RUN'].forEach((t, i) =>
+      ctx.fillText((i === battle.cursor ? '▶ ' : '  ') + t, 100 + (i % 2) * 66, 124 + Math.floor(i / 2) * 14));
   }
 }
 
 // ---------- start menu, items, save / load ----------
 const SAVE_KEY = 'rpg-engine-save';
-const options = ['BAG', 'SAVE', 'LOAD', 'EXIT'];
+const options = ['DECK', 'BAG', 'SAVE', 'LOAD', 'EXIT'];
 let menu = null;        // { view:'main' | 'bag', cursor }
 let wantMenu = false;   // START pressed, open once standing still
 
 function saveGame() {
   const { tx, ty, dir } = player;
   try {
-    localStorage.setItem(SAVE_KEY, JSON.stringify({ map:mapName(), tx, ty, dir, flags, items, party, blanks }));
+    localStorage.setItem(SAVE_KEY, JSON.stringify({ map:mapName(), tx, ty, dir, flags, items, party, storage, blanks, playTime }));
     message = 'Game saved.';
   } catch { message = 'Could not save here.'; }
 }
@@ -352,26 +478,64 @@ function loadGame() {
   Object.assign(flags, d.flags);
   items.splice(0, items.length, ...d.items);
   party.splice(0, party.length, ...d.party);
+  storage.splice(0, storage.length, ...(d.storage || []));
   blanks = d.blanks;
+  playTime = d.playTime || 0;
   queue = [];
   message = 'Game loaded.';
 }
 
 function updateMenu() {
   if (pressed.start) { menu = null; return; }
+  if (menu.view === 'deck') return updateDeck();
   if (menu.view === 'bag') { if (pressed.b) menu.view = 'main'; return; }
   if (pressed.up)   menu.cursor = (menu.cursor + options.length - 1) % options.length;
   if (pressed.down) menu.cursor = (menu.cursor + 1) % options.length;
   if (pressed.b) menu = null;
   else if (pressed.a) {
     const choice = options[menu.cursor];
-    if (choice === 'BAG') menu.view = 'bag';
+    if (choice === 'DECK') Object.assign(menu, { view:'deck', row:0 });
+    else if (choice === 'BAG') menu.view = 'bag';
     else {
       menu = null;
       if (choice === 'SAVE') saveGame();
       if (choice === 'LOAD') loadGame();
     }
   }
+}
+
+// A moves a card between your party and the rest of the deck
+function updateDeck() {
+  const list = [...party, ...storage];
+  if (pressed.b) menu.view = 'main';
+  if (pressed.up)   menu.row = (menu.row + list.length - 1) % list.length;
+  if (pressed.down) menu.row = (menu.row + 1) % list.length;
+  if (!pressed.a) return;
+  const m = list[menu.row];
+  if (party.includes(m)) {
+    if (!party.some(o => o !== m && o.hp > 0)) return;   // keep one who can fight
+    party.splice(party.indexOf(m), 1);
+    storage.push(m);
+  } else if (party.length < 7) {
+    storage.splice(storage.indexOf(m), 1);
+    party.push(m);
+  }
+}
+
+function drawDeck() {
+  drawBox(4, 4, 232, 152);
+  ctx.fillText(`DECK ${owned()}/${DECK_MAX}   PARTY ${party.length}/7   blank ${blanks}`, 12, 17);
+  const list = [...party, ...storage];
+  const top = Math.max(0, menu.row - 8);
+  list.slice(top, top + 9).forEach((m, k) => {
+    const i = top + k, y = 31 + k * 12;
+    ctx.fillStyle = colors[species[m.species]]; ctx.fillRect(22, y - 7, 7, 7);
+    ctx.fillStyle = '#222';
+    if (i === menu.row) ctx.fillText('▶', 12, y);
+    ctx.fillText(`${m.species} Lv${m.level} ${m.hp}/${stats(m).hp}`, 34, y);
+    if (i < party.length) ctx.fillText('★', 222, y);
+  });
+  ctx.fillText('★ party   A: move   B: back', 12, 143);
 }
 
 function drawBox(x, y, w, h) {
@@ -386,6 +550,7 @@ function drawMenu() {
     options.forEach((name, i) => ctx.fillText((i === menu.cursor ? '▶ ' : '  ') + name, 176, 18 + i*14));
     return;
   }
+  if (menu.view === 'deck') return drawDeck();
   drawBox(40, 8, 160, 144);
   ctx.fillText('BAG          B: back', 50, 22);
   const counts = {};
@@ -393,17 +558,17 @@ function drawMenu() {
   const rows = Object.entries(counts);
   rows.unshift(['Blank Card', blanks]);
   rows.slice(0, 6).forEach(([name, n], i) => ctx.fillText(`${name} x${n}`, 50, 40 + i*11));
-  ctx.fillText('TEAM', 50, 114);
-  party.slice(0, 2).forEach((m, i) => ctx.fillText(`${m.species} Lv${m.level} ${m.hp}/${stats(m).hp}`, 50, 127 + i*11));
 }
 
 function update() {
+  if (!title && !starter) playTime++;
   step();
   for (const k in pressed) delete pressed[k];
 }
 
 function step() {
-  if (pressed.start && !menu && !message && !fade && !queue.length && !battle && !starter) { wantMenu = true; pressed.start = false; }
+  if (pressed.start && !menu && !message && !fade && !queue.length && !battle && !starter && !title) { wantMenu = true; pressed.start = false; }
+  if (title) return updateTitle();
   if (starter) return updateStarter();
   if (fade) return updateFade();
   if (menu) return updateMenu();
@@ -611,7 +776,9 @@ function drawPlayer() {
 
 function drawEvents() {
   for (const e of events[mapName()] || []) {
+    if (flags[e.gone]) continue;
     const r = (c, a, b, w, h) => { ctx.fillStyle = c; ctx.fillRect(e.x*16+a, e.y*16+b, w, h); };
+    if (e.look === 'card') { r('#222', 4, 3, 8, 11); r('#fff', 5, 4, 6, 9); }
     if (e.look === 'sign') { r('#7a4a24', 7, 8, 2, 8); r('#b98a55', 2, 2, 12, 8); }
     if (e.look === 'npc')  { r('#3457d5', 3, 7, 10, 9); r('#f0c090', 4, 0, 8, 7); r('#222', 4, 0, 8, 2); }
   }
@@ -630,6 +797,7 @@ function drawMessage() {
 }
 
 function draw() {
+  if (title) return drawTitle();
   if (starter) return drawStarter();
   if (battle) { drawBattle(); if (message) drawMessage(); return; }
   // camera follows the player and stops at the map edges
