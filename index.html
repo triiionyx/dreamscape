@@ -125,7 +125,7 @@ const ctx = document.getElementById('screen').getContext('2d');
 // x,y are pixels. tx,ty is the tile the player is on or walking to.
 const player = { tx:14, ty:9, x:224, y:144, dir:'down', speed:0, moving:false, dist:0 };
 const dirs = { up:[0,-1], down:[0,1], left:[-1,0], right:[1,0] };
-const solid = '~#RHDWBZ';
+const solid = '~#RHDWBZ^';
 
 function blocked(x, y) {
   const g = map.ground[y]?.[x], o = map.objects[y]?.[x];
@@ -140,10 +140,29 @@ function blocked(x, y) {
 // look: 'npc', 'sign', or none (invisible). touch:true runs when stepped on.
 // commands: ['say', text]  ['set', flag]  ['give', item]
 //           ['warp', map, x, y]  ['if', flag, thenList, elseList]
+//           ['ask', question, yesList, noList]  ['fade']  ['heal']
+const innkeeper = { x:5, y:3, look:'npc', run:[
+  ['ask', 'Welcome to the inn. Rest for the night?',
+    [ ['fade'], ['heal'], ['say', 'Your monsters are fully healed. Come again!'] ],
+    [ ['say', 'Come back any time.'] ]]
+]};
+
 const events = {
   route: [ { x:7, y:9, look:'card', gone:'card1', run:[ ['blank', 1], ['set', 'card1'], ['say', 'You found a blank card!'] ] } ],
   room0: [ { x:7, y:2, run:[ ['heal'], ['say', 'You rest in your bed. Your team is healed.'] ] } ],
+  room1:   [ innkeeper ],
+  lakeInn: [ innkeeper ],
+  lakeside: [
+    { x:2, y:6, look:'sign', run:[ ['say', 'LAKESIDE. A quiet town by the water.'] ] },
+    { x:9, y:6, look:'sign', run:[ ['say', 'INN. Rest and heal your monsters.'] ] },
+    { x:16, y:9, look:'npc', run:[
+      ['if', 'lakePotion',
+        [ ['say', 'Water monsters love it here.'] ],
+        [ ['give', 'Potion'], ['set', 'lakePotion'], ['say', 'Welcome! Have a Potion for the road.'] ]]
+    ]}
+  ],
   town: [
+    { x:23, y:6, look:'sign', run:[ ['say', 'INN. Rest and heal your monsters.'] ] },
     { x:13, y:8, look:'sign', run:[ ['say', 'WELCOME TO TOWN. The route is to the east.'] ] },
     { x:17, y:6, look:'npc', run:[
       ['if', 'gotPotion',
@@ -159,7 +178,7 @@ const events = {
 };
 
 const flags = {}, items = [];
-let queue = [], message = null;
+let queue = [], message = null, choice = null;
 
 const mapName = () => Object.keys(maps).find(k => maps[k] === map);
 const eventAt = (x, y) => (events[mapName()] || []).find(e => e.x === x && e.y === y && !flags[e.gone]);
@@ -170,6 +189,8 @@ const commands = {
   give: item => items.push(item),
   do:   fn => fn(),
   heal: () => healAll(),
+  ask:  (text, yes = [], no = []) => { message = text; choice = { cursor:0, yes, no }; },
+  fade: () => goTo(mapName(), player.tx, player.ty),   // blink to black
   blank: n => blanks += Math.max(0, Math.min(n, DECK_MAX - owned())),
   warp: (name, x, y) => goTo(name, x, y),
   if:   (flag, yes = [], no = []) => queue.unshift(...(flags[flag] ? yes : no))
@@ -420,14 +441,24 @@ function playTurn() {
   runQueue();
 }
 
+function drinkPotion() {
+  const { me } = battle, before = me.hp;
+  const text = usePotion(me);
+  return me.hp > before ? [['say', text], foeTurn()] : [['say', text]];
+}
+
 function updateBattle() {
-  // 2x2 menu: 0 ATTACK, 1 CARD, 2 SWAP, 3 RUN
-  if (pressed.left || pressed.right) battle.cursor ^= 1;
-  if (pressed.up || pressed.down) battle.cursor ^= 2;
+  // 3 wide: 0 ATTACK, 1 CARD, 2 POTION / 3 SWAP, 4 RUN
+  const c = battle.cursor;
+  if (pressed.left && c % 3)               battle.cursor--;
+  if (pressed.right && c % 3 < 2 && c < 4) battle.cursor++;
+  if (pressed.down && c < 3)               battle.cursor = Math.min(c + 3, 4);
+  if (pressed.up && c > 2)                 battle.cursor -= 3;
   if (!pressed.a) return;
   if (battle.cursor === 0) return playTurn();
   if (battle.cursor === 1) queue = throwCard();
-  else if (battle.cursor === 2) queue = swapNext();
+  else if (battle.cursor === 2) queue = drinkPotion();
+  else if (battle.cursor === 3) queue = swapNext();
   else queue = [['say', 'You got away.'], ['do', () => battle = null]];
   runQueue();
 }
@@ -447,10 +478,48 @@ function drawBattle() {
   side(battle.foe, 6, 8, 178, 10);
   side(battle.me, 106, 70, 26, 70);
   if (!message && !queue.length) {
-    drawBox(92, 108, 144, 40);
-    ['ATTACK', `CARD x${blanks}`, 'SWAP', 'RUN'].forEach((t, i) =>
-      ctx.fillText((i === battle.cursor ? '▶ ' : '  ') + t, 100 + (i % 2) * 66, 124 + Math.floor(i / 2) * 14));
+    drawBox(20, 108, 216, 40);
+    ['ATTACK', `CARD x${blanks}`, `POTION x${potions()}`, 'SWAP', 'RUN'].forEach((t, i) =>
+      ctx.fillText((i === battle.cursor ? '▶ ' : '  ') + t, 26 + (i % 3) * 70, 124 + Math.floor(i / 3) * 14));
   }
+}
+
+// ---------- potions ----------
+function usePotion(m) {
+  const i = items.indexOf('Potion'), max = stats(m).hp;
+  if (i < 0) return 'You have no potions!';
+  if (m.hp <= 0) return `${m.species} has fainted. It needs rest.`;
+  if (m.hp >= max) return `${m.species} is already at full HP.`;
+  const healed = Math.min(20, max - m.hp);
+  m.hp += healed;
+  items.splice(i, 1);
+  return `${m.species} recovered ${healed} HP.`;
+}
+const potions = () => items.filter(n => n === 'Potion').length;
+const bagRows = () => [['Blank Card', blanks], ...[...new Set(items)].map(n => [n, items.filter(o => o === n).length])];
+
+function updateBag() {
+  const rows = bagRows(), list = menu.view === 'bag' ? rows : party;
+  if (pressed.b) { menu.view = menu.view === 'bag' ? 'main' : 'bag'; menu.row = 0; return; }
+  if (pressed.up)   menu.row = (menu.row + list.length - 1) % list.length;
+  if (pressed.down) menu.row = (menu.row + 1) % list.length;
+  if (!pressed.a) return;
+  if (menu.view === 'bag') {
+    if (rows[menu.row][0] === 'Potion') Object.assign(menu, { view:'target', row:0 });
+  } else {
+    message = usePotion(party[menu.row]);
+    menu = null;
+  }
+}
+
+function drawBag() {
+  drawBox(30, 8, 180, 144);
+  const bag = menu.view === 'bag';
+  ctx.fillText(bag ? 'BAG' : 'USE POTION ON', 40, 22);
+  const lines = bag ? bagRows().map(([n, c]) => `${n} x${c}`)
+                    : party.map(m => `${m.species} ${m.hp}/${stats(m).hp}`);
+  lines.forEach((t, i) => ctx.fillText((i === menu.row ? '▶ ' : '  ') + t, 40, 40 + i*12));
+  ctx.fillText('A: use   B: back', 40, 143);
 }
 
 // ---------- start menu, items, save / load ----------
@@ -488,14 +557,14 @@ function loadGame() {
 function updateMenu() {
   if (pressed.start) { menu = null; return; }
   if (menu.view === 'deck') return updateDeck();
-  if (menu.view === 'bag') { if (pressed.b) menu.view = 'main'; return; }
+  if (menu.view === 'bag' || menu.view === 'target') return updateBag();
   if (pressed.up)   menu.cursor = (menu.cursor + options.length - 1) % options.length;
   if (pressed.down) menu.cursor = (menu.cursor + 1) % options.length;
   if (pressed.b) menu = null;
   else if (pressed.a) {
     const choice = options[menu.cursor];
     if (choice === 'DECK') Object.assign(menu, { view:'deck', row:0 });
-    else if (choice === 'BAG') menu.view = 'bag';
+    else if (choice === 'BAG') Object.assign(menu, { view:'bag', row:0 });
     else {
       menu = null;
       if (choice === 'SAVE') saveGame();
@@ -551,13 +620,7 @@ function drawMenu() {
     return;
   }
   if (menu.view === 'deck') return drawDeck();
-  drawBox(40, 8, 160, 144);
-  ctx.fillText('BAG          B: back', 50, 22);
-  const counts = {};
-  items.forEach(name => counts[name] = (counts[name] || 0) + 1);
-  const rows = Object.entries(counts);
-  rows.unshift(['Blank Card', blanks]);
-  rows.slice(0, 6).forEach(([name, n], i) => ctx.fillText(`${name} x${n}`, 50, 40 + i*11));
+  drawBag();
 }
 
 function update() {
@@ -572,7 +635,16 @@ function step() {
   if (starter) return updateStarter();
   if (fade) return updateFade();
   if (menu) return updateMenu();
-  if (message) { if (pressed.a) { message = null; runQueue(); } return; }
+  if (message) {
+    if (choice) {
+      if (pressed.up || pressed.down) choice.cursor = 1 - choice.cursor;
+      if (!pressed.a && !pressed.b) return;
+      queue.unshift(...(pressed.a && choice.cursor === 0 ? choice.yes : choice.no));
+      choice = null;
+    } else if (!pressed.a) return;
+    message = null;
+    return runQueue();
+  }
   if (queue.length) return runQueue();
   if (battle) return updateBattle();
   if (wantMenu && !player.moving) { wantMenu = false; menu = { view:'main', cursor:0 }; return; }
@@ -587,9 +659,11 @@ function step() {
     if (d) {
       player.dir = d;
       const nx = player.tx + dirs[d][0], ny = player.ty + dirs[d][1];
-      const w = map.ground[0].length;
-      if (nx >= w && map.east)      goTo(map.east, 0, ny);
-      else if (nx < 0 && map.west)  goTo(map.west, maps[map.west].ground[0].length - 1, ny);
+      // walking off an edge through a path gate goes to the next section
+      if (nx >= 30 && ny === 7 && map.east)       goTo(map.east, 0, 7);
+      else if (nx < 0 && ny === 7 && map.west)    goTo(map.west, 29, 7);
+      else if (ny < 0 && nx === 14 && map.north)  goTo(map.north, 14, 19);
+      else if (ny >= 20 && nx === 14 && map.south) goTo(map.south, 14, 0);
       else if (!blocked(nx, ny)) {
         player.tx = nx; player.ty = ny;
         player.moving = true;
@@ -717,6 +791,126 @@ maps.room0.objects[2][7] = 'Z';   // your bed
 for (let x = 10; x < 21; x++)
   for (const y of [3,4,5,6,8,9,10,11,12]) route.ground[y][x] = 'G';
 
+// ---------- Lakeside: the town past the route ----------
+const lakeside = makeMap(30, 20, '.');
+lakeside.ground[7].fill(',');
+for (let y = 8; y < 17; y++) lakeside.ground[y][14] = ',';
+for (let y = 11; y < 16; y++) for (let x = 3; x < 10; x++) lakeside.ground[y][x] = '~';
+for (let x = 0; x < 30; x += 2) { tree(lakeside, x, 1); tree(lakeside, x+1, 19); }
+for (let y = 3; y < 19; y += 2) if (y !== 7) tree(lakeside, 29, y);
+maps.lakeside = lakeside;
+route.east = 'lakeside';
+lakeside.west = 'route';
+
+// a house: x,y is its top left corner. its door leads to its own room
+function addHouse(mapId, x, y, roomName) {
+  const m = maps[mapId];
+  for (let i = x; i < x+4; i++) {
+    m.objects[y][i] = 'R';
+    m.objects[y+1][i] = m.objects[y+2][i] = 'H';
+  }
+  m.objects[y+2][x+1] = 'D';
+  const room = makeMap(10, 8, '_');
+  room.objects[0].fill('W');
+  room.objects[2][2] = room.objects[2][3] = 'B';
+  room.ground[7][4] = 'M';
+  room.warps['4,7'] = [mapId, x+1, y+3];
+  maps[roomName] = room;
+  m.warps[(x+1) + ',' + (y+2)] = [roomName, 4, 7];
+}
+addHouse('lakeside', 5, 4, 'lakeInn');
+addHouse('lakeside', 18, 4, 'lakeHouse1');
+addHouse('lakeside', 20, 11, 'lakeHouse2');
+
+// ---------- the world ----------
+// One letter per 30x20 section. Change a letter to change the world.
+// H home  T town  - route  F forest  M m mountain  ~ water  . nothing
+const WORLD = [
+  '....Mm-T-F.',
+  '..TmMm..~~T',
+  '.-FM.......',
+  '.T-F...T...',
+  '-F-....~...',
+  'H-T~~~~T-T.',
+  '-F-....~...',
+  '.T-F...T...',
+  '.-F-T....~T',
+  '..T-F-T-~~~'
+];
+const townNames = ['Cinderfall','Mossgate','Tidewatch','Starfall','Ashford','Fernhollow','Brinemoor',
+                   'Moonrise','Palecrest','Willowmere','Duskport','Glimmer','Highreach'];
+const handBuilt = { '0,5':'town', '1,5':'route', '2,5':'lakeside' };
+const cell = (x, y) => (WORLD[y]?.[x] || '.') !== '.';
+const idAt = (x, y) => handBuilt[x+','+y] || `area_${x}_${y}`;
+
+// seeded random numbers, so the world is the same every time
+function seeded(seed) {
+  return () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+}
+
+// clear a tile and lay ground on it (used for paths and gates)
+function carve(m, x, y, ground) {
+  if (m.objects[y][x] === '#' && y > 0) m.above[y-1][x] = ' ';
+  m.objects[y][x] = ' ';
+  m.ground[y][x] = ground;
+}
+
+function generate(id, type, seed) {
+  const rand = seeded(seed), int = (a, b) => a + Math.floor(rand() * (b - a + 1));
+  const mountain = type === 'M' || type === 'm';
+  const m = maps[id] = makeMap(30, 20, type === '~' ? '~' : mountain ? ':' : '.');
+  const obstacle = (x, y) => mountain ? m.objects[y][x] = '^' : tree(m, x, y);
+  const patch = (tile, w, h) => {
+    const px = int(2, 27-w), py = int(3, 17-h);
+    for (let y = py; y < py+h; y++) for (let x = px; x < px+w; x++) m.ground[y][x] = tile;
+  };
+  if (type === '~') return;
+
+  // border
+  for (let x = 0; x < 30; x += 2) { obstacle(x, 1); obstacle(x+1, 19); }
+  for (let y = 3; y < 19; y += 2) { obstacle(0, y); obstacle(29, y); }
+
+  if (type === 'T') return;
+  if (type === '-') { patch('G', 8, 4); patch('G', 7, 5); }
+  if (type === 'F') { patch('G', 9, 5); patch('G', 8, 4); patch('G', 6, 4); }
+  if (mountain) patch('G', 7, 4);
+  const count = type === 'F' ? 80 : mountain ? 70 : 12;
+  for (let i = 0; i < count; i++) obstacle(int(2, 27), int(3, 17));
+}
+
+// build every section, connect neighbors and lay the paths
+let towns = 0;
+WORLD.forEach((row, gy) => [...row].forEach((type, gx) => {
+  if (!cell(gx, gy)) return;
+  const id = idAt(gx, gy);
+  if (!maps[id]) {
+    generate(id, type, gx * 100 + gy + 7);
+    if (type === 'T') {
+      const name = townNames[towns++ % townNames.length];
+      addHouse(id, 5, 3, id + '_inn');
+      addHouse(id, 20, 3, id + '_house1');
+      addHouse(id, 20, 11, id + '_house2');
+      events[id + '_inn'] = [ innkeeper ];
+      events[id] = [
+        { x:12, y:6, look:'sign', run:[ ['say', `${name.toUpperCase()} TOWN`] ] },
+        { x:9,  y:6, look:'sign', run:[ ['say', 'INN. Rest and heal your monsters.'] ] }
+      ];
+    }
+  }
+
+  const m = maps[id], path = type === '~' ? '=' : ',';
+  const link = (side, x, y, cells) => {
+    if (!cell(x, y)) return;
+    m[side] = idAt(x, y);
+    cells.forEach(([a, b]) => carve(m, a, b, path));
+  };
+  const range = (a, b) => Array.from({ length:b-a+1 }, (_, i) => a+i);
+  link('west',  gx-1, gy, range(0, 14).map(x => [x, 7]));
+  link('east',  gx+1, gy, range(14, 29).map(x => [x, 7]));
+  link('north', gx, gy-1, range(0, 7).map(y => [14, y]));
+  link('south', gx, gy+1, range(7, 19).map(y => [14, y]));
+}));
+
 let map = town;
 let fade = null;   // { t, to:[name, x, y] } while changing maps
 
@@ -742,6 +936,9 @@ const tiles = {
   'R': ['#b84a3a', 0,12,16,4,'#8e3429'],
   'H': ['#e8dcc0', 4,4,8,6,'#7fb4d9'],
   'D': ['#e8dcc0', 3,2,10,14,'#6b4226'],
+  ':': ['#b3a27f'],
+  '=': ['#a9763f', 0,14,16,2,'#7a5128'],
+  '^': ['#8a8580', 3,2,10,6,'#aaa59f'],
   'G': ['#4a9a45', 3,4,10,9,'#2f7a37'],
   'Z': ['#c0392b', 3,1,10,5,'#fff'],
   '_': ['#c99f6b', 0,15,16,1,'#b0875a'],
@@ -785,6 +982,10 @@ function drawEvents() {
 }
 
 function drawMessage() {
+  if (choice) {
+    drawBox(176, 74, 56, 36);
+    ['YES', 'NO'].forEach((t, i) => ctx.fillText((i === choice.cursor ? '▶ ' : '  ') + t, 184, 89 + i*14));
+  }
   ctx.fillStyle = '#222'; ctx.fillRect(4, 112, 232, 44);
   ctx.fillStyle = '#fff'; ctx.fillRect(6, 114, 228, 40);
   ctx.fillStyle = '#222'; ctx.font = '8px monospace';
